@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: media-search-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    healthCheckPath: /health
+    envVars:
+      - key: BASE_URL
+        value: https://example.com
+      - key: REQUEST_TIMEOUT
+        value: "20"
+      - key: CORS_ORIGINS
+        value: "*"
