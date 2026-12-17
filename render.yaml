@@ -8,9 +8,9 @@ services:
     healthCheckPath: /health
     envVars:
       - key: BASE_URL
-        value: https://animesalt.cx
+        value: https://animesalt.at
       - key: BASE_URLS
-        value: https://animesalt.cx,https://animesalttv.to,https://animesalt.at,https://animesalt.me
+        value: https://animesalt.at,https://animesalt.cx,https://animesalttv.to,https://animesalt.me
       - key: REQUEST_TIMEOUT
         value: "20"
       - key: CORS_ORIGINS
