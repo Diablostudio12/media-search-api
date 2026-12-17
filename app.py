@@ -19,7 +19,7 @@ DEFAULT_BASE_URLS = (
 BASE_URL = os.getenv("BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/")
 _configured_urls = os.getenv("BASE_URLS", DEFAULT_BASE_URLS)
 SITE_BASE_URLS = list(dict.fromkeys(
-    [BASE_URL] + [
+    [DEFAULT_BASE_URL, BASE_URL] + [
         item.strip().rstrip("/")
         for item in _configured_urls.split(",")
         if item.strip()
