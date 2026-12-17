@@ -1,21 +1,22 @@
-import os
 import logging
+import os
 from urllib.parse import urljoin, urlparse, urlencode
 
 import cloudscraper
+import requests
 from bs4 import BeautifulSoup
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
-# Configuration
-DEFAULT_BASE_URL = "https://animesalt.cx"
+# Keep the active mirror first. Render's render.yaml uses the same order.
+DEFAULT_BASE_URL = "https://animesalt.at"
 DEFAULT_BASE_URLS = (
+    "https://animesalt.at,"
     "https://animesalt.cx,"
     "https://animesalttv.to,"
-    "https://animesalt.at,"
     "https://animesalt.me"
 )
-BASE_URL = os.getenv("BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+BASE_URL = os.getenv("BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/")
 _configured_urls = os.getenv("BASE_URLS", DEFAULT_BASE_URLS)
 SITE_BASE_URLS = list(dict.fromkeys(
     [BASE_URL] + [
@@ -29,7 +30,7 @@ ALLOWED_HOSTS = {
     for site_url in SITE_BASE_URLS
     if urlparse(site_url).hostname
 }
-REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
+REQUEST_TIMEOUT = max(1, int(os.getenv("REQUEST_TIMEOUT", "20")))
 MAX_RESPONSE_SIZE = 10 * 1024 * 1024
 ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*")
 
@@ -49,6 +50,12 @@ CORS(
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+class PageFetchError(Exception):
+    def __init__(self, message, status_code=502):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def create_scraper():
@@ -81,10 +88,18 @@ def fetch_page(url):
                 stream=True,
             )
             try:
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    status = 404 if response.status_code == 404 else 502
+                    raise PageFetchError(
+                        f"Source website returned HTTP {response.status_code}.",
+                        status,
+                    )
+
                 content_type = response.headers.get("Content-Type", "")
                 if "text/html" not in content_type.lower():
-                    raise ValueError("The requested resource is not HTML.")
+                    raise PageFetchError(
+                        "The requested resource is not an HTML page.", 415
+                    )
 
                 content = bytearray()
                 for chunk in response.iter_content(chunk_size=8192):
@@ -92,15 +107,31 @@ def fetch_page(url):
                         continue
                     content.extend(chunk)
                     if len(content) > MAX_RESPONSE_SIZE:
-                        raise ValueError(
-                            "Response exceeds maximum allowed size."
+                        raise PageFetchError(
+                            "Source page exceeds the 10 MB response limit.", 413
                         )
+
                 return BeautifulSoup(bytes(content), "html.parser")
             finally:
                 response.close()
+    except PageFetchError:
+        raise
+    except requests.exceptions.Timeout as exc:
+        logger.warning("Source page timed out: %s", url)
+        raise PageFetchError(
+            f"Source website did not respond within {REQUEST_TIMEOUT} seconds.",
+            504,
+        ) from exc
+    except requests.exceptions.RequestException as exc:
+        logger.warning("Source connection failed for %s: %s", url, exc)
+        raise PageFetchError(
+            "Could not connect to the source website.", 502
+        ) from exc
     except Exception as exc:
-        logger.exception("Page fetching failed: %s", url)
-        raise RuntimeError("Unable to fetch the requested page.") from exc
+        logger.exception("Unexpected page-fetch failure: %s", url)
+        raise PageFetchError(
+            "Unable to fetch or parse the source page.", 502
+        ) from exc
 
 
 def validate_page_url(url):
@@ -136,16 +167,9 @@ def extract_poster(element, site_base_url):
 def parse_search_results(soup, site_base_url):
     results = []
     seen_urls = set()
-
     selectors = [
-        "article",
-        ".post",
-        ".post-item",
-        ".movie-item",
-        ".video-item",
-        ".search-result",
-        ".result-item",
-        ".item",
+        "article", ".post", ".post-item", ".movie-item",
+        ".video-item", ".search-result", ".result-item", ".item",
     ]
 
     elements = []
@@ -153,27 +177,19 @@ def parse_search_results(soup, site_base_url):
         elements = soup.select(selector)
         if elements:
             break
-
     if not elements:
         elements = soup.select("a:has(img)")
 
     base_host = urlparse(site_base_url).hostname
-
     for element in elements:
         link = element.select_one("a[href]")
         if element.name == "a" and element.get("href"):
             link = element
-        if not link:
+        if not link or not link.get("href"):
             continue
 
-        href = link.get("href")
-        if not href:
-            continue
-
-        page_url = urljoin(site_base_url + "/", href)
-        if urlparse(page_url).hostname != base_host:
-            continue
-        if page_url in seen_urls:
+        page_url = urljoin(site_base_url + "/", link["href"])
+        if urlparse(page_url).hostname != base_host or page_url in seen_urls:
             continue
 
         title = (
@@ -183,14 +199,12 @@ def parse_search_results(soup, site_base_url):
         )
         if not title:
             heading = element.select_one("h1, h2, h3, h4, .title")
-            if heading:
-                title = heading.get_text(" ", strip=True)
+            title = heading.get_text(" ", strip=True) if heading else ""
         if not title:
             continue
 
-        poster = (
-            extract_poster(element, site_base_url)
-            or extract_poster(link, site_base_url)
+        poster = extract_poster(element, site_base_url) or extract_poster(
+            link, site_base_url
         )
         results.append({
             "title": title.strip(),
@@ -202,21 +216,27 @@ def parse_search_results(soup, site_base_url):
     return results
 
 
+def extract_page_title(soup):
+    for selector in ("h1", ".entry-title", ".post-title", ".title"):
+        element = soup.select_one(selector)
+        if element:
+            title = element.get_text(" ", strip=True)
+            if title:
+                return title
+    if soup.title:
+        return soup.title.get_text(" ", strip=True)
+    return ""
+
+
 def extract_episodes(soup, page_url):
     episodes = []
     seen_urls = set()
-
     selectors = [
-        ".episodes a[href]",
-        ".episode-list a[href]",
-        ".episodelist a[href]",
-        ".episode-listing a[href]",
-        ".episodes-list a[href]",
-        ".playlist a[href]",
-        ".seasons a[href]",
-        ".eplister a[href]",
-        ".episodios a[href]",
-        ".watch-list a[href]",
+        ".episodes a[href]", ".episode-list a[href]",
+        ".episodelist a[href]", ".episode-listing a[href]",
+        ".episodes-list a[href]", ".playlist a[href]",
+        ".seasons a[href]", ".eplister a[href]",
+        ".episodios a[href]", ".watch-list a[href]",
         ".download-links a[href]",
     ]
 
@@ -226,30 +246,29 @@ def extract_episodes(soup, page_url):
 
     if not elements:
         for link in soup.select("a[href]"):
-            text = link.get_text(" ", strip=True).lower()
-            if any(keyword in text for keyword in (
+            label = link.get_text(" ", strip=True).lower()
+            if any(word in label for word in (
                 "episode", "episodio", "season", "watch"
             )):
                 elements.append(link)
 
     base_host = urlparse(page_url).hostname
-
     for element in elements:
         href = element.get("href")
         if not href:
             continue
-
         episode_url = urljoin(page_url, href)
-        if urlparse(episode_url).hostname != base_host:
-            continue
-        if episode_url in seen_urls:
+        if urlparse(episode_url).hostname != base_host or episode_url in seen_urls:
             continue
 
-        title = element.get_text(" ", strip=True) or element.get("title", "")
-        episodes.append({
-            "title": title.strip(),
-            "url": episode_url,
-        })
+        title = (
+            element.get_text(" ", strip=True)
+            or element.get("title", "")
+            or element.get("aria-label", "")
+        )
+        if not title:
+            continue
+        episodes.append({"title": title.strip(), "url": episode_url})
         seen_urls.add(episode_url)
 
     return episodes
@@ -259,21 +278,18 @@ def extract_iframes(soup, page_url):
     embeds = []
     seen_urls = set()
 
-    for iframe in soup.select("iframe[src]"):
-        src = iframe.get("src")
-        if not src:
-            continue
-
-        embed_url = urljoin(page_url, src)
-        if embed_url in seen_urls:
-            continue
-
-        embeds.append({
-            "url": embed_url,
-            "title": iframe.get("title", ""),
-            "name": iframe.get("name", ""),
-        })
-        seen_urls.add(embed_url)
+    for iframe in soup.select("iframe"):
+        for attribute in ("src", "data-src"):
+            raw_url = iframe.get(attribute)
+            if not raw_url:
+                continue
+            embed_url = urljoin(page_url, raw_url.strip())
+            parsed = urlparse(embed_url)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if embed_url not in seen_urls:
+                embeds.append(embed_url)
+                seen_urls.add(embed_url)
 
     return embeds
 
@@ -282,15 +298,9 @@ def extract_iframes(soup, page_url):
 def search():
     query = request.args.get("q", "").strip()
     if not query:
-        return jsonify({
-            "success": False,
-            "error": "Search query is required.",
-        }), 400
+        return jsonify({"success": False, "error": "Search query is required."}), 400
     if len(query) > 200:
-        return jsonify({
-            "success": False,
-            "error": "Search query is too long.",
-        }), 400
+        return jsonify({"success": False, "error": "Search query is too long."}), 400
 
     combined_results = []
     seen_urls = set()
@@ -302,17 +312,12 @@ def search():
             soup = fetch_page(search_url)
             site_results = parse_search_results(soup, site_base_url)
             successful_sources.append(site_base_url)
-
             for item in site_results:
                 if item["url"] not in seen_urls:
                     combined_results.append(item)
                     seen_urls.add(item["url"])
-        except Exception:
-            logger.warning(
-                "Search failed for configured source: %s",
-                site_base_url,
-                exc_info=True,
-            )
+        except PageFetchError:
+            logger.warning("Search failed for source: %s", site_base_url, exc_info=True)
 
     if not successful_sources:
         return jsonify({
@@ -331,32 +336,29 @@ def search():
 
 @app.route("/api/details", methods=["GET"])
 def details():
-    page_url = request.args.get("url", "").strip()
     try:
-        page_url = validate_page_url(page_url)
+        page_url = validate_page_url(request.args.get("url", "").strip())
         soup = fetch_page(page_url)
-        embeds = extract_iframes(soup, page_url)
         episodes = extract_episodes(soup, page_url)
+        embeds = extract_iframes(soup, page_url)
 
         return jsonify({
             "success": True,
             "url": page_url,
-            "total_embeds": len(embeds),
-            "total_episodes": len(episodes),
-            "embeds": embeds,
+            "title": extract_page_title(soup),
             "episodes": episodes,
+            "embeds": embeds,
         }), 200
     except ValueError as exc:
-        return jsonify({
-            "success": False,
-            "error": str(exc),
-        }), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
+    except PageFetchError as exc:
+        return jsonify({"success": False, "error": str(exc)}), exc.status_code
     except Exception:
         logger.exception("Details endpoint failed")
         return jsonify({
             "success": False,
-            "error": "Unable to retrieve page details.",
-        }), 502
+            "error": "An unexpected error occurred while reading page details.",
+        }), 500
 
 
 @app.route("/health", methods=["GET"])
