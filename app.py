@@ -1,6 +1,6 @@
 import logging
 import os
-from urllib.parse import urljoin, urlparse, urlencode
+from urllib.parse import urljoin, urlparse, urlunparse, urlencode
 
 import cloudscraper
 import requests
@@ -12,9 +12,9 @@ from flask_cors import CORS
 DEFAULT_BASE_URL = "https://animesalt.at"
 DEFAULT_BASE_URLS = (
     "https://animesalt.at,"
-    "https://animesalt.cx,"
+    "https://animesalt.me,"
     "https://animesalttv.to,"
-    "https://animesalt.me"
+    "https://animesalt.cx"
 )
 BASE_URL = os.getenv("BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/")
 _configured_urls = os.getenv("BASE_URLS", DEFAULT_BASE_URLS)
@@ -53,9 +53,13 @@ logger = logging.getLogger(__name__)
 
 
 class PageFetchError(Exception):
-    def __init__(self, message, status_code=502):
+    def __init__(
+        self, message, status_code=502, source_status_code=None, retryable=False
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.source_status_code = source_status_code
+        self.retryable = retryable
 
 
 def create_scraper():
@@ -93,6 +97,8 @@ def fetch_page(url):
                     raise PageFetchError(
                         f"Source website returned HTTP {response.status_code}.",
                         status,
+                        source_status_code=response.status_code,
+                        retryable=response.status_code in (403, 404),
                     )
 
                 content_type = response.headers.get("Content-Type", "")
@@ -121,6 +127,7 @@ def fetch_page(url):
         raise PageFetchError(
             f"Source website did not respond within {REQUEST_TIMEOUT} seconds.",
             504,
+            retryable=True,
         ) from exc
     except requests.exceptions.RequestException as exc:
         logger.warning("Source connection failed for %s: %s", url, exc)
@@ -258,7 +265,13 @@ def extract_episodes(soup, page_url):
         if not href:
             continue
         episode_url = urljoin(page_url, href)
-        if urlparse(episode_url).hostname != base_host or episode_url in seen_urls:
+        episode_path = urlparse(episode_url).path.lower()
+        if (
+            urlparse(episode_url).hostname != base_host
+            or "/episode/" not in episode_path
+            or "/series/" in episode_path
+            or episode_url in seen_urls
+        ):
             continue
 
         title = (
@@ -272,6 +285,43 @@ def extract_episodes(soup, page_url):
         seen_urls.add(episode_url)
 
     return episodes
+
+
+def fetch_details_page(page_url):
+    """Fetch a details page, retrying retryable failures on configured mirrors."""
+    requested = urlparse(page_url)
+    candidates = [page_url]
+
+    for site_base_url in SITE_BASE_URLS:
+        mirror = urlparse(site_base_url)
+        if mirror.hostname == requested.hostname:
+            continue
+        candidates.append(urlunparse((
+            mirror.scheme,
+            mirror.netloc,
+            requested.path or "/",
+            requested.params,
+            requested.query,
+            requested.fragment,
+        )))
+
+    last_error = None
+    for index, candidate_url in enumerate(candidates):
+        try:
+            return fetch_page(candidate_url), candidate_url
+        except PageFetchError as exc:
+            last_error = exc
+            has_more_mirrors = index < len(candidates) - 1
+            if not exc.retryable or not has_more_mirrors:
+                raise
+            logger.warning(
+                "Details fetch failed for %s; retrying the same path on the next mirror.",
+                candidate_url,
+            )
+
+    if last_error:
+        raise last_error
+    raise PageFetchError("No configured source mirrors are available.", 502)
 
 
 def extract_iframes(soup, page_url):
@@ -338,9 +388,9 @@ def search():
 def details():
     try:
         page_url = validate_page_url(request.args.get("url", "").strip())
-        soup = fetch_page(page_url)
-        episodes = extract_episodes(soup, page_url)
-        embeds = extract_iframes(soup, page_url)
+        soup, fetched_url = fetch_details_page(page_url)
+        episodes = extract_episodes(soup, fetched_url)
+        embeds = extract_iframes(soup, fetched_url)
 
         return jsonify({
             "success": True,
